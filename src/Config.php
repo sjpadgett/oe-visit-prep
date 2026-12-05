@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Configuration (config.php) and the registered clients (var/clients.json).
+ * Configuration and registered clients in the persistent state directory.
  *
  * The client list is also the issuer allowlist: the app only launches against a FHIR server it
  * is registered with, so a forged ?iss= never receives a code or a token.
@@ -30,19 +30,26 @@ final class Config
         if (self::$config === null) {
             $override = getenv('VISITPREP_CONFIG');
             $file = is_string($override) && $override !== '' ? $override : dirname(__DIR__) . '/config.php';
-            if (!is_file($file)) {
-                throw new RuntimeException('Missing config.php: copy config.sample.php to config.php and set app_url.');
+            $loaded = is_file($file) ? require $file : [];
+            if (!is_array($loaded)) {
+                throw new RuntimeException('config.php must return an array.');
             }
-            $loaded = require $file;
-            if (!is_array($loaded) || !is_string($loaded['app_url'] ?? null) || $loaded['app_url'] === '') {
-                throw new RuntimeException('config.php must return an array with app_url.');
-            }
-            self::$config = $loaded + [
-                'app_name' => 'Visit Prep',
+            $saved = self::readState();
+            $appUrl = getenv('VISITPREP_APP_URL');
+            $defaults = [
+                'app_url' => self::detectedAppUrl(),
                 'verify_tls' => true,
-                'clients_file' => dirname(__DIR__) . '/var/clients.json',
+                'clients_file' => self::stateDir() . '/clients.json',
                 'contact' => 'admin@example.org',
             ];
+            if (is_string($appUrl) && $appUrl !== '') {
+                $defaults['app_url'] = $appUrl;
+            }
+            self::$config = array_merge($defaults, $loaded, $saved);
+            if (!is_string(self::$config['app_url']) || self::$config['app_url'] === '') {
+                self::$config['app_url'] = self::detectedAppUrl();
+            }
+            self::$config['app_name'] ??= 'Visit Prep';
             self::$config['app_url'] = rtrim((string)self::$config['app_url'], '/');
         }
 
@@ -58,6 +65,54 @@ final class Config
     public static function verifyTls(): bool
     {
         return (bool)(self::all()['verify_tls'] ?? true);
+    }
+
+    public static function stateDir(): string
+    {
+        $override = getenv('VISITPREP_VAR');
+        return is_string($override) && $override !== '' ? rtrim($override, '/\\') : dirname(__DIR__) . '/var';
+    }
+
+    /** @return array<string, mixed> */
+    private static function readState(): array
+    {
+        $file = self::stateDir() . '/config.json';
+        $state = is_file($file) ? json_decode((string)file_get_contents($file), true) : [];
+        return is_array($state) ? $state : [];
+    }
+
+    /** @param array<string, mixed> $changes */
+    public static function save(array $changes): void
+    {
+        $state = array_merge(self::readState(), $changes);
+        $dir = self::stateDir();
+        if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) {
+            throw new RuntimeException("Cannot create {$dir}");
+        }
+        $file = $dir . '/config.json';
+        $tmp = $file . '.' . bin2hex(random_bytes(4));
+        if (file_put_contents($tmp, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n", LOCK_EX) === false
+            || !rename($tmp, $file)) {
+            @unlink($tmp);
+            throw new RuntimeException("Cannot write {$file}");
+        }
+        @chmod($file, 0600);
+        self::$config = null;
+    }
+
+    public static function isSetUp(): bool
+    {
+        return is_string(self::readState()['admin_hash'] ?? null);
+    }
+
+    public static function detectedAppUrl(): string
+    {
+        $host = (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? 'localhost');
+        $scheme = strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+        if ($scheme === '') {
+            $scheme = (($_SERVER['HTTPS'] ?? '') !== '' && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+        }
+        return $scheme . '://' . explode(',', $host)[0];
     }
 
     public static function launchUri(): string

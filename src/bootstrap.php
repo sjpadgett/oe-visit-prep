@@ -38,7 +38,8 @@ function start_page(): void
         session_name('visitprep');
         session_start([
             'cookie_httponly' => true,
-            'cookie_secure' => (($_SERVER['HTTPS'] ?? '') !== '' && $_SERVER['HTTPS'] !== 'off'),
+            'cookie_secure' => (($_SERVER['HTTPS'] ?? '') !== '' && $_SERVER['HTTPS'] !== 'off')
+                || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https',
             'cookie_samesite' => 'Lax',
             'use_strict_mode' => true,
         ]);

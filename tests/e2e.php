@@ -15,10 +15,18 @@ declare(strict_types=1);
 
 $root = dirname(__DIR__);
 $work = sys_get_temp_dir() . '/visitprep-e2e-' . getmypid();
+if (is_dir($work)) {
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($work, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+    foreach ($iterator as $entry) {
+        $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+    }
+    rmdir($work);
+}
 mkdir($work, 0700, true);
 $app = 'http://127.0.0.1:18190';
 $ehr = 'http://127.0.0.1:18191';
 $ehrNoWrites = 'http://127.0.0.1:18192';
+$ehrNoQuestionnaire = 'http://127.0.0.1:18193';
 file_put_contents("{$work}/config.php", '<?php return ' . var_export([
     'app_url' => $app, 'verify_tls' => false, 'clients_file' => "{$work}/clients.json",
 ], true) . ';');
@@ -32,9 +40,13 @@ $start = static function (string $address, string $docroot, ?string $router, arr
     $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
     $servers[] = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['file', $null, 'w'], 2 => ['file', "{$work}/server.log", 'a']], $pipes, null, array_merge(getenv(), $env));
 };
-$start('127.0.0.1:18190', "{$root}/public", null, ['VISITPREP_CONFIG' => "{$work}/config.php"]);
+$start('127.0.0.1:18190', "{$root}/public", null, [
+    'VISITPREP_CONFIG' => "{$work}/config.php",
+    'VISITPREP_VAR' => "{$work}/state",
+]);
 $start('127.0.0.1:18191', "{$root}/tests", "{$root}/tests/mock-ehr.php", ['MOCK_STATE_FILE' => "{$work}/ehr.json"]);
 $start('127.0.0.1:18192', "{$root}/tests", "{$root}/tests/mock-ehr.php", ['MOCK_STATE_FILE' => "{$work}/ehr2.json", 'MOCK_WRITES' => 'off']);
+$start('127.0.0.1:18193', "{$root}/tests", "{$root}/tests/mock-ehr.php", ['MOCK_STATE_FILE' => "{$work}/ehr3.json", 'MOCK_NO_QUESTIONNAIRE' => '1']);
 register_shutdown_function(static function () use (&$servers): void {
     foreach ($servers as $server) {
         proc_terminate($server);
@@ -44,6 +56,10 @@ usleep(700000);
 
 $count = 0;
 $failures = 0;
+ob_start();
+require "{$root}/src/bootstrap.php";
+session_name('visitprep-test');
+session_start();
 function check(string $name, bool $ok, string $detail = ''): void
 {
     global $count, $failures;
@@ -72,6 +88,7 @@ $cli = static function (string $script, string $args) use ($root, $work): array 
     return [$code, implode("\n", $output)];
 };
 putenv("VISITPREP_CONFIG={$work}/config.php");
+putenv("VISITPREP_VAR={$work}/state");
 $ehrState = static fn(string $file = 'ehr.json'): array => json_decode((string)file_get_contents("{$work}/{$file}"), true) ?: [];
 
 // --- registration ----------------------------------------------------------------------------
@@ -153,5 +170,59 @@ check('the page without a sign-in asks to open it again', $r['status'] === 401);
 $log = is_file("{$work}/server.log") ? (string)file_get_contents("{$work}/server.log") : '';
 check('no PHP warnings or errors', !preg_match('~PHP (Warning|Notice|Fatal|Deprecated)~', $log), $log);
 
+// --- protected setup and in-app registration -------------------------------------------------
+$setupJar = "{$work}/setup-cookies.txt";
+$r = http('GET', "{$app}/setup.php", $setupJar);
+$setupCsrf = preg_match('~name="csrf" value="([0-9a-f]+)"~', $r['body'], $m) === 1 ? $m[1] : '';
+$setupKey = trim((string)file_get_contents("{$work}/state/setup-key.txt"));
+check('setup page renders a CSRF-protected one-time-key form', $r['status'] === 200
+    && $setupCsrf !== '' && str_contains($r['body'], 'Create administrator'));
+\OpenEMR\VisitPrep\Setup::claim($setupKey, 'test-admin-password-123', 'test-admin-password-123');
+check('first setup claims the app and saves administrator credentials',
+    \OpenEMR\VisitPrep\Setup::isAdmin() && \OpenEMR\VisitPrep\Config::isSetUp());
+\OpenEMR\VisitPrep\Config::save(['app_url' => 'https://visitprep.example']);
+$setupResult = \OpenEMR\VisitPrep\Registration::register("{$ehr}/fhir");
+$setupClient = (json_decode((string)file_get_contents("{$work}/clients.json"), true) ?: [])["{$ehr}/fhir"] ?? [];
+check('admin registration logic dynamically registers and saves the client', $setupResult['issuer'] === "{$ehr}/fhir"
+    && isset($setupClient['client_id'], $setupClient['client_secret']));
+$setupPayload = end($ehrState()['clients'])['body'] ?? [];
+check('setup registration uses the configured public launch and callback URLs',
+    ($setupPayload['initiate_login_uri'] ?? '') === 'https://visitprep.example/launch.php'
+    && ($setupPayload['redirect_uris'][0] ?? '') === 'https://visitprep.example/callback.php');
+$setupClient = \OpenEMR\VisitPrep\Config::clientFor("{$ehr}/fhir") ?? [];
+$disabled = \OpenEMR\VisitPrep\SetupActions::checkClient($setupClient);
+$setupClient['checked'] = ['state' => $disabled['state'], 'detail' => $disabled['detail'], 'at' => gmdate('c')];
+\OpenEMR\VisitPrep\Config::saveClient("{$ehr}/fhir", $setupClient);
+check('registration check reports not-enabled clients and persists the status', $disabled['state'] === 'not_enabled'
+    && (\OpenEMR\VisitPrep\Config::clientFor("{$ehr}/fhir")['checked']['state'] ?? '') === 'not_enabled');
+$mockFile = "{$work}/ehr.json";
+$mockData = json_decode((string)file_get_contents($mockFile), true);
+$mockData['clients'][$setupClient['client_id']]['enabled'] = true;
+file_put_contents($mockFile, json_encode($mockData));
+$enabled = \OpenEMR\VisitPrep\SetupActions::checkClient($setupClient);
+check('registration check reports enabled and returns rotated token', $enabled['state'] === 'enabled'
+    && $enabled['token'] !== $setupClient['registration_access_token']);
+$setupClient['registration_access_token'] = $enabled['token'];
+\OpenEMR\VisitPrep\Config::saveClient("{$ehr}/fhir", $setupClient);
+check('rotated registration token is saved', (\OpenEMR\VisitPrep\Config::clientFor("{$ehr}/fhir")['registration_access_token'] ?? '') === $enabled['token']);
+$present = \OpenEMR\VisitPrep\SetupActions::questionnaire("{$ehr}/fhir", 'staff-token');
+check('Questionnaire setup reports an existing questionnaire', $present['state'] === 'present');
+try {
+    \OpenEMR\VisitPrep\SetupActions::questionnaire("{$ehrNoQuestionnaire}/fhir", 'staff-no-write-token');
+    $badTokenRejected = false;
+} catch (RuntimeException $exception) {
+    $badTokenRejected = str_contains($exception->getMessage(), 'staff token');
+    $permissionError = $exception->getMessage();
+}
+check('Questionnaire permission failure is actionable', $badTokenRejected, $permissionError ?? 'No error was raised');
+$created = \OpenEMR\VisitPrep\SetupActions::questionnaire("{$ehrNoQuestionnaire}/fhir", 'staff-token');
+$presentAfterCreate = \OpenEMR\VisitPrep\SetupActions::questionnaire("{$ehrNoQuestionnaire}/fhir", 'staff-token');
+check('Questionnaire setup creates when absent and recognizes it afterward', $created['state'] === 'created' && $presentAfterCreate['state'] === 'present');
+
 echo ($failures === 0 ? 'OK' : 'FAILED') . " ({$count} checks, {$failures} failures)\n";
+$iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($work, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+foreach ($iterator as $entry) {
+    $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+}
+rmdir($work);
 exit($failures === 0 ? 0 : 1);

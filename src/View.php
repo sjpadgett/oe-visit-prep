@@ -17,11 +17,12 @@ namespace OpenEMR\VisitPrep;
 
 final class View
 {
-    public static function header(string $title): void
+    public static function header(string $title, bool $withBootstrap = false): void
     {
         echo '<!doctype html><html lang="en"><head><meta charset="utf-8">'
             . '<meta name="viewport" content="width=device-width, initial-scale=1">'
             . '<title>' . h($title) . ' · ' . h(Config::string('app_name')) . '</title>'
+            . ($withBootstrap ? '<link rel="stylesheet" href="assets/vendor/bootstrap-5.3.8/bootstrap.min.css">' : '')
             . '<link rel="stylesheet" href="assets/app.css"></head><body><main class="page">';
     }
 
@@ -32,11 +33,11 @@ final class View
             . '</main></body></html>';
     }
 
-    public static function error(int $status, string $title, string $message): never
+    public static function error(int $status, string $title, string $message, bool $withBootstrap = false): never
     {
         http_response_code($status);
-        self::header($title);
-        echo '<h1>' . h($title) . '</h1><p class="notice warn">' . h($message) . '</p>';
+        self::header($title, $withBootstrap);
+        echo '<h1>' . h($title) . '</h1><p class="' . ($withBootstrap ? 'alert alert-warning' : 'notice warn') . '">' . h($message) . '</p>';
         self::footer();
         exit;
     }

@@ -19,6 +19,8 @@ declare(strict_types=1);
 $stateFile = (string)getenv('MOCK_STATE_FILE');
 $state = is_file($stateFile) ? (json_decode((string)file_get_contents($stateFile), true) ?: []) : [];
 $state += ['clients' => [], 'codes' => [], 'tokens' => [], 'responses' => [], 'log' => []];
+$state['tokens']['staff-token'] = 'user/Questionnaire.write';
+$state['tokens']['staff-no-write-token'] = 'user/Questionnaire.rs';
 $save = static function () use (&$state, $stateFile): void {
     file_put_contents($stateFile, json_encode($state, JSON_UNESCAPED_SLASHES));
 };
@@ -55,8 +57,23 @@ switch (true) {
     case $path === '/oauth/registration' && $method === 'POST':
         $body = json_decode((string)file_get_contents('php://input'), true) ?: [];
         $id = 'client-' . count($state['clients']);
-        $state['clients'][$id] = ['secret' => 'secret-' . $id, 'redirect_uris' => $body['redirect_uris'] ?? [], 'body' => $body];
-        $json(201, ['client_id' => $id, 'client_secret' => 'secret-' . $id]);
+        $state['clients'][$id] = ['secret' => 'secret-' . $id, 'redirect_uris' => $body['redirect_uris'] ?? [], 'body' => $body, 'enabled' => false];
+        $state['clients'][$id]['registration_access_token'] = 'registration-' . $id . '-1';
+        $json(201, ['client_id' => $id, 'client_secret' => 'secret-' . $id,
+            'registration_client_uri' => $base . '/oauth/client/' . $id,
+            'registration_access_token' => $state['clients'][$id]['registration_access_token']]);
+
+    case preg_match('~^/oauth/client/(client-\\d+)$~', $path, $match) === 1 && $method === 'GET':
+        $client = $state['clients'][$match[1]] ?? null;
+        if ($client === null || !hash_equals((string)($client['registration_access_token'] ?? ''), substr((string)($_SERVER['HTTP_AUTHORIZATION'] ?? ''), 7))) {
+            $json(401, ['error' => 'invalid_token']);
+        }
+        if (($client['enabled'] ?? false) !== true) {
+            $json(404, ['error' => 'invalid_client']);
+        }
+        $client['registration_access_token'] = 'registration-' . $match[1] . '-' . (count($state['log']) + 1);
+        $state['clients'][$match[1]] = $client;
+        $json(200, ['client_id' => $match[1], 'registration_access_token' => $client['registration_access_token']]);
 
     case $path === '/oauth/authorize':
         $client = $state['clients'][$_GET['client_id'] ?? ''] ?? null;
@@ -113,7 +130,16 @@ switch (true) {
     case $path === '/fhir/Appointment':
         $json(200, $bundle([['resourceType' => 'Appointment', 'id' => 'ap1', 'status' => 'booked', 'start' => gmdate('Y-m-d\T15:00:00\Z', time() + 86400 * 3), 'description' => 'Annual exam']]));
     case $path === '/fhir/Questionnaire':
-        $json(200, getenv('MOCK_NO_QUESTIONNAIRE') === '1' ? $bundle([]) : $bundle([[
+        if ($method === 'POST') {
+            if (!str_contains(' ' . $state['tokens'][substr((string)$_SERVER['HTTP_AUTHORIZATION'], 7)] . ' ', ' user/Questionnaire.write ')) {
+                $json(403, ['resourceType' => 'OperationOutcome', 'issue' => [['code' => 'forbidden', 'diagnostics' => 'no user/Questionnaire.write scope']]]);
+            }
+            $resource = json_decode((string)file_get_contents('php://input'), true) ?: [];
+            $resource['id'] = 'q-added';
+            $state['questionnaire'] = $resource;
+            $json(201, $resource);
+        }
+        $json(200, getenv('MOCK_NO_QUESTIONNAIRE') === '1' && !isset($state['questionnaire']) ? $bundle([]) : $bundle([$state['questionnaire'] ?? [
             'resourceType' => 'Questionnaire', 'id' => 'q-visit', 'title' => 'Visit Prep: medicines and allergies', 'url' => $base . '/fhir/Questionnaire/q-visit',
             'identifier' => [['system' => 'urn:ietf:rfc:3986', 'value' => 'http://open-emr.org/fhir/Questionnaire/visit-prep']],
         ]]));
